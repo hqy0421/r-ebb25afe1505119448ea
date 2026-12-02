@@ -1,5 +1,6 @@
 import { Network, type Place, type Segment } from '../graph/network';
 import type { Region, RegionSource } from './catalog';
+import type { Entrance } from '../entrances/model';
 
 export interface DeviceStorage {
   getItem(key: string): Promise<string | null>;
@@ -59,8 +60,51 @@ export function validateRegion(raw: unknown): Region {
     }
     segments.set(edge.id, edge);
   }
+
+  const entrances: Entrance[] = [];
+  if (region.entrances !== undefined) {
+    if (!Array.isArray(region.entrances)) throw new Error('Invalid entrances list.');
+    const entranceIds = new Set<string>();
+    for (const rawEntrance of region.entrances) {
+      if (!rawEntrance || !nonempty(rawEntrance.id) || entranceIds.has(rawEntrance.id) ||
+          !nonempty(rawEntrance.name) || !nonempty(rawEntrance.destinationId) ||
+          !places.get(rawEntrance.destinationId)?.destination ||
+          !finite(rawEntrance.x) || !finite(rawEntrance.y) ||
+          !nonempty(rawEntrance.approachEdgeId) ||
+          !segments.has(rawEntrance.approachEdgeId) ||
+          !['forward', 'reverse'].includes(rawEntrance.approachDirection) ||
+          !rawEntrance.access ||
+          !finite(rawEntrance.access.steps) || rawEntrance.access.steps < 0 ||
+          !finite(rawEntrance.access.widthCm) || rawEntrance.access.widthCm <= 0 ||
+          typeof rawEntrance.access.automatic !== 'boolean') {
+        throw new Error('Invalid or duplicate entrance.');
+      }
+      const approachEdge = segments.get(rawEntrance.approachEdgeId)!;
+      const directionAllowed = rawEntrance.approachDirection === 'forward'
+        ? approachEdge.direction !== 'reverse'
+        : approachEdge.direction !== 'forward';
+      if (!directionAllowed) throw new Error('Entrance approach direction is not mapped.');
+      entranceIds.add(rawEntrance.id);
+      entrances.push({
+        id: rawEntrance.id,
+        destinationId: rawEntrance.destinationId,
+        name: rawEntrance.name,
+        x: rawEntrance.x,
+        y: rawEntrance.y,
+        approachEdgeId: rawEntrance.approachEdgeId,
+        approachDirection: rawEntrance.approachDirection,
+        access: {
+          steps: rawEntrance.access.steps,
+          widthCm: rawEntrance.access.widthCm,
+          automatic: rawEntrance.access.automatic,
+        },
+        ...(nonempty(rawEntrance.note) ? { note: rawEntrance.note } : {}),
+      });
+    }
+  }
+
   return { id: region.id, name: region.name, revision: region.revision,
-    places: [...places.values()], segments: [...segments.values()] };
+    places: [...places.values()], segments: [...segments.values()], entrances };
 }
 
 export function toNetwork(region: Region): Network {

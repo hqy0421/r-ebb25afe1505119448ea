@@ -1,6 +1,15 @@
 import type { Arc } from '../graph/network';
 import type { Observation } from '../field/observations';
 
+export type EntryRequirements = {
+  /** Steps at the doorway the traveler can manage independently (0 = step-free). */
+  maxSteps: number;
+  /** Minimum clear doorway width in centimetres. */
+  minDoorWidthCm: number;
+  /** Whether an automatic/assisted door is required for independent entry. */
+  requiresAutomatic: boolean;
+};
+
 export type Profile = {
   id: string;
   label: string;
@@ -8,15 +17,22 @@ export type Profile = {
   maxDownhill: number;
   allowLoose: boolean;
   signalOnly: boolean;
+  /** Doorway conditions the profile can enter independently. Absent = no door checks. */
+  entry?: EntryRequirements;
 };
 
 export const profiles: readonly Profile[] = [
-  { id: 'wheelchair', label: 'Manual wheelchair', maxUphill: 6, maxDownhill: 7, allowLoose: false, signalOnly: true },
-  { id: 'gentle', label: 'Gentler slopes', maxUphill: 4, maxDownhill: 5, allowLoose: false, signalOnly: true },
-  { id: 'walker', label: 'Walking aid', maxUphill: 8, maxDownhill: 8, allowLoose: true, signalOnly: false },
+  { id: 'wheelchair', label: 'Manual wheelchair', maxUphill: 6, maxDownhill: 7, allowLoose: false, signalOnly: true,
+    entry: { maxSteps: 0, minDoorWidthCm: 90, requiresAutomatic: false } },
+  { id: 'gentle', label: 'Gentler slopes', maxUphill: 4, maxDownhill: 5, allowLoose: false, signalOnly: true,
+    entry: { maxSteps: 0, minDoorWidthCm: 90, requiresAutomatic: false } },
+  { id: 'walker', label: 'Walking aid', maxUphill: 8, maxDownhill: 8, allowLoose: true, signalOnly: false,
+    entry: { maxSteps: 2, minDoorWidthCm: 70, requiresAutomatic: false } },
 ];
 
-export type BlockCode = 'break' | 'grade' | 'surface' | 'crossing' | 'observation';
+export type BlockCode =
+  | 'break' | 'grade' | 'surface' | 'crossing' | 'observation'
+  | 'entrance-access' | 'entrance-closure';
 export type Block = { code: BlockCode; message: string; observationId?: string };
 
 export function active(observation: Observation, at: number): boolean {

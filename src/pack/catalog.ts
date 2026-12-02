@@ -1,4 +1,5 @@
 import type { Place, Segment } from '../graph/network';
+import type { Entrance } from '../entrances/model';
 
 export type Region = {
   id: string;
@@ -6,6 +7,8 @@ export type Region = {
   name: string;
   places: Place[];
   segments: Segment[];
+  /** Destination entrances (doors). Absent/empty = plain place-to-place routing. */
+  entrances?: readonly Entrance[];
 };
 export type CatalogueEntry = Pick<Region, 'id' | 'revision' | 'name'>;
 
@@ -47,6 +50,38 @@ const riverside: Region = {
     segment('canal-path', 'Canal path', 'foot', 'stairs', 74, { surface: 'loose' }),
     segment('canal-break', 'Canal steps', 'stairs', 'library', 31, { broken: true }),
     segment('market-crossing', 'Market crossing', 'market', 'library', 52, { crossing: 'marked' }),
+  ],
+  entrances: [
+    {
+      id: 'library-main',
+      destinationId: 'library',
+      name: 'Library Main entrance',
+      x: 110, y: 63,
+      approachEdgeId: 'library-walk',
+      approachDirection: 'forward',
+      access: { steps: 0, widthCm: 120, automatic: true },
+      note: 'Step-free main door, approached along Library walk from Upper landing.',
+    },
+    {
+      id: 'library-signal',
+      destinationId: 'library',
+      name: 'South signal entrance',
+      x: 113.5, y: 66.5,
+      approachEdgeId: 'crossing',
+      approachDirection: 'forward',
+      access: { steps: 0, widthCm: 96, automatic: false },
+      note: 'Step-free side door reached across the signal-controlled Library crossing from Signal corner.',
+    },
+    {
+      id: 'library-market',
+      destinationId: 'library',
+      name: 'Market-side door',
+      x: 107.5, y: 67,
+      approachEdgeId: 'market-crossing',
+      approachDirection: 'forward',
+      access: { steps: 1, widthCm: 76, automatic: false },
+      note: 'Narrow market-side door with one threshold step, reached across the marked Market crossing.',
+    },
   ],
 };
 

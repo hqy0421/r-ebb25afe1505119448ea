@@ -4,14 +4,21 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { RegionSource, type Region } from '../pack/catalog';
 import { InstalledRegions, toNetwork } from '../pack/installed';
 import { FieldLog, forRegion, type Observation } from '../field/observations';
+import { EntranceLog } from '../field/entranceLog';
 import { active, profiles } from '../rules/passability';
 import { begin, preview, relocate, resume, type Guidance } from '../journey/session';
-import type { RouteResult } from '../journey/route';
+import {
+  commitEntrance, evaluateEntranceWalk, initialEntrancePlan,
+  type EntranceOption, type EntrancePlan, type EntranceWalkState,
+} from '../journey/entrance';
+import { windowActive, type EntranceClosure } from '../entrances/model';
+import type { Route, RouteResult } from '../journey/route';
 import { RegionMap } from './RegionMap';
 
 const source = new RegionSource();
 const installed = new InstalledRegions(AsyncStorage);
 const field = new FieldLog(AsyncStorage);
+const entranceLog = new EntranceLog(AsyncStorage);
 const minute = 60_000;
 const demoStart = Date.UTC(2025, 5, 16, 10);
 
@@ -90,6 +97,10 @@ export default function App() {
   const [edgeId, setEdgeId] = useState('');
   const [note, setNote] = useState('');
   const [windowMinutes, setWindowMinutes] = useState(30);
+  const [entranceRecords, setEntranceRecords] = useState<EntranceClosure[]>([]);
+  const [planEntranceId, setPlanEntranceId] = useState<string | null>(null);
+  const [closureTargetKind, setClosureTargetKind] = useState<'segment' | 'entrance'>('segment');
+  const [entranceTargetId, setEntranceTargetId] = useState('');
   const writeInProgress = useRef(false);
 
   const region = regions.find(item => item.id === regionId);
@@ -98,10 +109,40 @@ export default function App() {
   const destinations = region?.places.filter(place => place.destination) ?? [];
   const observations = region ? forRegion(records, region) : [];
   const activeIds = new Set(observations.filter(row => active(row, at)).map(row => row.edgeId));
-  const result = region && network ? (
-    guidance ? resume(region, network, guidance, profile, records, at) :
-      origin && destination ? preview(region, network, origin, destination, profile, records, at) : undefined
+  const destinationEntrances = region?.entrances?.filter(entrance => entrance.destinationId === destination) ?? [];
+  const walkEntrances = region?.entrances
+    ?.filter(entrance => entrance.destinationId === guidance?.destination) ?? [];
+  const entrancePlan: EntrancePlan | undefined =
+    region && network && !guidance && origin && destination && destinationEntrances.length > 0
+      ? initialEntrancePlan(region, network, origin, destination, profile, records, entranceRecords, at)
+      : undefined;
+  const walkState: EntranceWalkState | undefined =
+    region && network && guidance && walkEntrances.length > 0
+      ? evaluateEntranceWalk(region, network, guidance, profile, records, entranceRecords, at)
+      : undefined;
+  const classicResult: RouteResult | undefined = region && network ? (
+    guidance
+      ? walkEntrances.length === 0 ? resume(region, network, guidance, profile, records, at) : undefined
+      : origin && destination && destinationEntrances.length === 0
+        ? preview(region, network, origin, destination, profile, records, at)
+        : undefined
   ) : undefined;
+  const planSelectedId = planEntranceId &&
+    entrancePlan?.options.some(option => option.entrance.id === planEntranceId && option.compliant)
+    ? planEntranceId
+    : entrancePlan?.recommendedId ?? null;
+  const planOption: EntranceOption | undefined =
+    entrancePlan?.options.find(option => option.entrance.id === planSelectedId);
+  const planRoute: Route | undefined = planOption?.compliant ? planOption.route ?? undefined : undefined;
+  const startRoute: Route | undefined = !guidance
+    ? planRoute ?? (classicResult?.kind === 'route' ? classicResult : undefined)
+    : undefined;
+  const mapRoute: Route | undefined = walkState?.kind === 'on-route'
+    ? walkState.route
+    : planRoute ?? (classicResult?.kind === 'route' ? classicResult : undefined);
+  const alternativeRoutes: Route[] = walkState?.kind === 'choice-required'
+    ? walkState.alternatives.map(option => option.route).filter((route): route is Route => route !== null)
+    : [];
 
   function selectRegion(next?: Region) {
     const places = next?.places.filter(place => place.destination) ?? [];
@@ -109,16 +150,21 @@ export default function App() {
     setOrigin(places[0]?.id ?? '');
     setDestination(places[1]?.id ?? '');
     setEdgeId(next?.segments[0]?.id ?? '');
+    setEntranceTargetId(next?.entrances?.[0]?.id ?? '');
+    setClosureTargetKind('segment');
+    setPlanEntranceId(null);
     setNote('');
     setGuidance(null);
   }
 
   useEffect(() => {
     let live = true;
-    Promise.all([installed.read(), field.read()]).then(([storedRegions, storedRecords]) => {
+    Promise.all([installed.read(), field.read(), entranceLog.read()])
+      .then(([storedRegions, storedRecords, storedEntranceRecords]) => {
       if (!live) return;
       setRegions(storedRegions);
       setRecords(storedRecords);
+      setEntranceRecords(storedEntranceRecords);
       selectRegion(storedRegions[0]);
       setStorageReady(true);
     }).catch(error => {
@@ -181,6 +227,48 @@ export default function App() {
     });
   }
 
+  function addEntranceObservation() {
+    if (!region || !entranceTargetId) return;
+    void write(async () => {
+      const next = await entranceLog.add(region, entranceTargetId, {
+        note, startsAt: at, endsAt: at + windowMinutes * minute,
+      });
+      setEntranceRecords(next);
+      setNote('');
+      setNotice('Entrance closure saved on this device.');
+    });
+  }
+
+  function withdrawEntrance(id: string) {
+    void write(async () => {
+      setEntranceRecords(await entranceLog.withdraw(id));
+      setNotice('Entrance closure withdrawn.');
+    });
+  }
+
+  function chooseDestination(id: string) {
+    setDestination(id);
+    setPlanEntranceId(null);
+  }
+
+  function chooseProfile(id: string) {
+    setProfileId(id);
+    setPlanEntranceId(null);
+  }
+
+  /** Pre-walk door pick: only a compliant entrance may be selected. */
+  function choosePlanEntrance(option: EntranceOption) {
+    if (!option.compliant) return;
+    setPlanEntranceId(option.entrance.id);
+  }
+
+  /** Mid-walk switch happens only after the user explicitly picks an alternative. */
+  function chooseWalkEntrance(entranceId: string) {
+    if (!guidance) return;
+    setGuidance(commitEntrance(guidance, entranceId));
+    setNotice('Entrance changed to your selected door.');
+  }
+
   const position = guidance?.position;
   const positionName = position?.kind === 'place' ? network?.places.get(position.placeId)?.name :
     position?.kind === 'segment' ? network?.segments.get(position.edgeId)?.name +
@@ -225,10 +313,13 @@ export default function App() {
           </Text>}
           {region && network && <>
             <Card title={region.name + ' map'}>
-              <RegionMap network={network} route={result?.kind === 'route' ? result : undefined}
-                position={position} blocked={activeIds} />
+              <RegionMap network={network} route={mapRoute}
+                position={position} blocked={activeIds}
+                entrances={region.entrances ?? []}
+                selectedEntranceId={guidance?.entranceId ?? planSelectedId}
+                secondaryRoutes={alternativeRoutes} />
               <View style={styles.row}>
-                <Text style={styles.muted}>Green route · blue location · dashed closure</Text>
+                <Text style={styles.muted}>Green route · amber dashed alternatives · amber doors · blue location · dashed closure</Text>
                 <Text style={styles.muted}>{new Date(at).toISOString().slice(11, 16)} UTC sample time</Text>
               </View>
               <Action label="Advance sample clock by 15 minutes" disabled={busy} onPress={() => setAt(at + 15 * minute)} />
@@ -237,6 +328,9 @@ export default function App() {
               {guidance ? <View style={styles.stack}>
                 <Text style={styles.label}>{'To ' + (network.places.get(guidance.destination)?.name ?? guidance.destination)}</Text>
                 <Text accessibilityLiveRegion="polite" style={styles.body}>{positionName}</Text>
+                {guidance.entranceId && <Text style={styles.muted}>
+                  {'Entrance: ' + (region.entrances?.find(entrance => entrance.id === guidance.entranceId)?.name ?? guidance.entranceId)}
+                </Text>}
               </View> : <>
                 <Text style={styles.label}>From</Text>
                 <View style={styles.row}>{destinations.map(place =>
@@ -245,16 +339,96 @@ export default function App() {
                 <Text style={styles.label}>To</Text>
                 <View style={styles.row}>{destinations.map(place =>
                   <Action key={place.id} label={place.name} selected={destination === place.id} disabled={busy}
-                    onPress={() => setDestination(place.id)} />)}</View>
+                    onPress={() => chooseDestination(place.id)} />)}</View>
               </>}
               <Text style={styles.label}>Access profile</Text>
               <View style={styles.row}>{profiles.map(item =>
                 <Action key={item.id} label={item.label} selected={item.id === profileId} disabled={busy}
-                  onPress={() => setProfileId(item.id)} />)}</View>
-              {result && <RouteDetails result={result} region={region} />}
+                  onPress={() => chooseProfile(item.id)} />)}</View>
+              {!guidance && entrancePlan && (
+                <View style={styles.stack}>
+                  <Text style={styles.label}>Destination entrances</Text>
+                  {entrancePlan.options.map(option => (
+                    <View key={option.entrance.id} style={styles.entranceRow}>
+                      {option.compliant ? (
+                        <View style={styles.row}>
+                          <Action label={`${option.entrance.name} · ${Math.round(option.metres ?? 0)} m`}
+                            selected={planSelectedId === option.entrance.id} disabled={busy}
+                            onPress={() => choosePlanEntrance(option)} />
+                        </View>
+                      ) : (
+                        <Text style={styles.label}>{option.entrance.name} · not usable for this profile and time</Text>
+                      )}
+                      <Text style={styles.muted}>{option.entrance.note}</Text>
+                      {!option.compliant && option.blocks.map((reason, index) => (
+                        <Text key={index} accessibilityLiveRegion="polite" style={styles.warning}>{reason.message}</Text>
+                      ))}
+                    </View>
+                  ))}
+                  {planRoute ? <RouteDetails result={planRoute} region={region} /> :
+                    <Text accessibilityLiveRegion="polite" style={styles.warning}>
+                      No entrance currently satisfies the approach and passage conditions. Withdraw a closure or change the profile or sample time.
+                    </Text>}
+                </View>
+              )}
+              {guidance && walkState?.kind === 'on-route' && <>
+                {walkState.approachHelp && (
+                  <View style={styles.approachBox}>
+                    <Text accessibilityRole="header" style={styles.approachTitle}>Legal approach required</Text>
+                    <Text accessibilityLiveRegion="polite" style={styles.body}>{walkState.approachHelp.message}</Text>
+                    {walkState.approachHelp.steps.map((step, index) => (
+                      <Text key={index} style={styles.muted}>{index + 1}. {step}</Text>
+                    ))}
+                  </View>
+                )}
+                <Text style={styles.muted}>Entrance: {walkState.entrance.name}</Text>
+                <RouteDetails result={walkState.route} region={region} />
+              </>}
+              {guidance && walkState?.kind === 'choice-required' && (
+                <View style={styles.stack}>
+                  <View style={styles.issueBox}>
+                    <Text accessibilityRole="header" style={styles.issueTitle}>
+                      {walkState.selected ? `${walkState.selected.name} is no longer usable` : 'Choose an entrance'}
+                    </Text>
+                    {walkState.reasons.map((reason, index) => (
+                      <Text key={index} accessibilityLiveRegion="polite" style={styles.warning}>{reason.message}</Text>
+                    ))}
+                    {walkState.blocked.map(({ arc, reasons }, index) => (
+                      <Text key={`blocked-${index}`} style={styles.warning}>
+                        {arc.edge.name} toward {network.places.get(arc.to)?.name ?? arc.to} ·{' '}
+                        {reasons.map(reason => reason.message).join(' ')}
+                      </Text>
+                    ))}
+                    <Text style={styles.body}>
+                      Your committed entrance stays selected until you explicitly choose another compliant entrance below.
+                    </Text>
+                  </View>
+                  {walkState.alternatives.length === 0 && (
+                    <Text style={styles.warning}>No other entrance currently meets the approach and passage conditions.</Text>
+                  )}
+                  {walkState.alternatives.map(option => {
+                    if (!option.route) return null;
+                    const route = option.route;
+                    return (
+                      <View key={option.entrance.id} style={styles.choiceCard}>
+                        <Text style={styles.label}>{option.entrance.name} · {Math.round(option.metres ?? 0)} m from here</Text>
+                        <Text style={styles.muted}>{option.entrance.note}</Text>
+                        <Action label={`Use ${option.entrance.name}`} primary disabled={busy}
+                          onPress={() => chooseWalkEntrance(option.entrance.id)} />
+                        <RouteDetails result={route} region={region} />
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+              {guidance && walkState?.kind === 'unavailable' && (
+                <RouteDetails result={walkState.result} region={region} />
+              )}
+              {!guidance && !entrancePlan && classicResult && <RouteDetails result={classicResult} region={region} />}
+              {guidance && !walkState && classicResult && <RouteDetails result={classicResult} region={region} />}
               {guidance ? <Action label="End walk" disabled={busy} onPress={() => setGuidance(null)} /> :
-                result?.kind === 'route' && result.legs.length > 0 &&
-                <Action label="Start walk" primary disabled={busy} onPress={() => setGuidance(begin(result))} />}
+                startRoute && startRoute.legs.length > 0 &&
+                <Action label="Start walk" primary disabled={busy} onPress={() => setGuidance(begin(startRoute))} />}
             </Card>
             {guidance && <Card title="Location samples">
               <Text style={styles.body}>Select a junction or a measured point on a segment. Routing starts from the projected position.</Text>
@@ -275,16 +449,32 @@ export default function App() {
               </View>
             </Card>}
             <Card title="Field closures">
-              <Text style={styles.body}>Choose a local segment and record when it becomes impassable.</Text>
-              <View style={styles.row}>{region.segments.map(edge =>
-                <Action key={edge.id} label={edge.name} selected={edgeId === edge.id} disabled={busy}
-                  onPress={() => setEdgeId(edge.id)} />)}</View>
+              <Text style={styles.body}>Close a segment or a specific entrance (door) and record the reason. Active closures recompute the walk and offer compliant alternatives.</Text>
+              <View style={styles.row}>
+                <Action label="Closure on segment" selected={closureTargetKind === 'segment'} disabled={busy}
+                  onPress={() => setClosureTargetKind('segment')} />
+                <Action label="Closure on entrance" selected={closureTargetKind === 'entrance'}
+                  disabled={busy || (region.entrances?.length ?? 0) === 0}
+                  onPress={() => setClosureTargetKind('entrance')} />
+              </View>
+              {closureTargetKind === 'segment' ? (
+                <View style={styles.row}>{region.segments.map(edge =>
+                  <Action key={edge.id} label={edge.name} selected={edgeId === edge.id} disabled={busy}
+                    onPress={() => setEdgeId(edge.id)} />)}</View>
+              ) : (
+                <View style={styles.row}>{(region.entrances ?? []).map(entrance =>
+                  <Action key={entrance.id} label={entrance.name} selected={entranceTargetId === entrance.id}
+                    disabled={busy} onPress={() => setEntranceTargetId(entrance.id)} />)}</View>
+              )}
               <TextInput accessibilityLabel="Closure reason" placeholder="Closure reason" placeholderTextColor="#596b62"
                 style={styles.input} value={note} onChangeText={setNote} editable={!busy} maxLength={160} />
               <View style={styles.row}>{[15, 30, 60].map(duration =>
                 <Action key={duration} label={duration + ' min'} selected={windowMinutes === duration} disabled={busy}
                   onPress={() => setWindowMinutes(duration)} />)}</View>
-              <Action label="Record closure" primary disabled={busy || !note.trim() || !edgeId} onPress={addObservation} />
+              <Action label={closureTargetKind === 'segment' ? 'Record segment closure' : 'Record entrance closure'}
+                primary disabled={busy || !note.trim() ||
+                  (closureTargetKind === 'segment' ? !edgeId : !entranceTargetId)}
+                onPress={closureTargetKind === 'segment' ? addObservation : addEntranceObservation} />
               {observations.map(row => (
                 <View key={row.id} style={styles.leg}>
                   <Text style={styles.label}>{network.segments.get(row.edgeId)?.name ?? row.edgeId} · {row.note}</Text>
@@ -293,6 +483,18 @@ export default function App() {
                     {new Date(row.endsAt).toISOString().slice(11, 16)} UTC
                   </Text>
                   <Action label="Withdraw closure" disabled={busy} onPress={() => withdraw(row.id)} />
+                </View>
+              ))}
+              {entranceRecords.map(row => (
+                <View key={row.id} style={styles.leg}>
+                  <Text style={styles.label}>
+                    {region.entrances?.find(entrance => entrance.id === row.entranceId)?.name ?? row.entranceId} · {row.note}
+                  </Text>
+                  <Text style={styles.muted}>
+                    {windowActive(row.startsAt, row.endsAt, at) ? 'Active' : at < row.startsAt ? 'Scheduled' : 'Expired'} · through{' '}
+                    {new Date(row.endsAt).toISOString().slice(11, 16)} UTC
+                  </Text>
+                  <Action label="Withdraw entrance closure" disabled={busy} onPress={() => withdrawEntrance(row.id)} />
                 </View>
               ))}
             </Card>
@@ -331,6 +533,15 @@ const styles = StyleSheet.create({
   summary: { fontSize: 17, fontWeight: '800', color: '#165440' },
   warning: { fontSize: 15, lineHeight: 21, fontWeight: '700', color: '#863a29' },
   leg: { borderTopWidth: 1, borderColor: '#dbe4d9', paddingVertical: 8, gap: 3 },
+  entranceRow: { borderTopWidth: 1, borderColor: '#dbe4d9', paddingTop: 8, gap: 4 },
+  entranceUnavailable: { paddingVertical: 4 },
+  approachBox: { backgroundColor: '#fdf3e3', borderColor: '#e3c98f', borderWidth: 1,
+    borderRadius: 12, padding: 10, gap: 6 },
+  approachTitle: { fontSize: 15, fontWeight: '800', color: '#7c4a12' },
+  issueBox: { backgroundColor: '#fbeee9', borderColor: '#e0b3a4', borderWidth: 1,
+    borderRadius: 12, padding: 10, gap: 6 },
+  issueTitle: { fontSize: 16, fontWeight: '800', color: '#863a29' },
+  choiceCard: { borderTopWidth: 1, borderColor: '#dbe4d9', paddingTop: 8, gap: 6 },
   input: { padding: 10, borderColor: '#aebfb3', borderWidth: 1, borderRadius: 10,
     color: '#253c32', minHeight: 44, fontSize: 15 },
 });
